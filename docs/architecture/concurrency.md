@@ -87,8 +87,7 @@ class DigitalOutputDevice(BridgedDevice[DigitalPort]):
     async def _set_state_locked(self, *, state: bool) -> None:
         # assumes the lock is already held — never takes it again
         await self._ensure_mode_locked(PinMode.OUTPUT)  # locked helper calling locked helper: fine
-        await self._board.digital_write(self._port, ...)
-        self._is_on = state
+        await self._board.digital_write(self._port, ..., on_written=lambda: self._record_state(state=state))
 ```
 
 - Public methods acquire `self._lock` and immediately delegate.
@@ -101,7 +100,7 @@ class DigitalOutputDevice(BridgedDevice[DigitalPort]):
 
 ## Cancellation safety
 
-A task can be cancelled at any `await` point. Three patterns in the codebase
+A task can be cancelled at any `await` point. The patterns below
 handle that without leaking a lock or stranding hardware in an unsafe state.
 
 ### `async with lock:` always releases
@@ -109,6 +108,35 @@ handle that without leaking a lock or stranding hardware in an unsafe state.
 Every lock acquisition in the library goes through `async with`, so
 cancellation mid-operation releases the lock automatically — the next
 operation on that device is never blocked by a task that disappeared.
+
+### A started bus cycle always finishes
+
+[`asyncio.shield`][asyncio.shield] keeps *work* alive, but the cancelled *caller*
+resumes at once, leaves its `async with lock:` block, and the work carries on
+unprotected. `Uninterruptible.run()` (`groveyard/uninterruptible.py`) instead
+finishes the work first and delivers the cancellation afterwards, however many
+arrive:
+
+- **A blocking `smbus2` call** keeps the bus lock until its worker thread is done.
+- **A bridged write → settle → read cycle** keeps the bus until the firmware has
+  finished. The firmware discards commands that arrive while it is busy, so
+  releasing the bus early could lose another task's "off". A cancelled DHT read
+  therefore takes up to about 0.35 s to return.
+
+Waiting *for* a lock stays immediately cancellable, except that a cancelled
+`Buzzer.beep()` waits for the bus to send its silencing write, a cancelled
+`Board.connect()` waits for it to close the bus, and a started `Board.disconnect()`
+waits for every device and the bus.
+
+A write that reached the board is recorded in the driver's cache even if the task
+that asked for it was cancelled meanwhile: output drivers update their cache from
+an `on_written` callback that runs inside the protected cycle.
+
+The work runs in a task that ignores cancellation, so it also survives the end of
+`asyncio.run()` and a second Ctrl-C, both of which cancel every remaining task
+directly. Such work must not use `asyncio.timeout`, `wait_for` or `TaskGroup`, which
+rely on cancelling themselves. Device shutdowns may: the sweep runs each
+`device.close()` in an ordinary task and tries again if teardown cancels it.
 
 ### A cancelled shutdown must not strand an energised actuator
 
@@ -140,42 +168,34 @@ still reach the hardware.
 ### A cleanup sweep must finish even while it is being cancelled
 
 [`Board.disconnect()`][groveyard.Board.disconnect] closes every attached
-device and then the bus. That sweep runs under
-[`asyncio.shield`][asyncio.shield]:
+device and then the bus. That sweep is uninterruptible too:
 
 ```python
 async with self._lifecycle_lock:
-    shutdown = asyncio.ensure_future(self._shut_everything_down())
-    try:
-        await asyncio.shield(shutdown)
-    except asyncio.CancelledError:
-        await shutdown  # let the sweep finish anyway
-        raise  # then re-raise for the caller
+    await Uninterruptible.run(self._shut_everything_down())
 ```
 
-Without the shield, a Ctrl-C or a collapsing
+Otherwise a Ctrl-C or a collapsing
 [`asyncio.TaskGroup`][asyncio.TaskGroup] could cancel `disconnect()` half-way
 through the device list, leaving the rest of the actuators energised and the
-bus descriptor open. With it, the sweep always finishes — every device is
+bus descriptor open. This way the sweep always finishes — every device is
 closed, the bus is closed — and only *then* is the cancellation re-raised to
 the caller, so structured concurrency still sees the cancellation happen.
 
-[`Buzzer.beep()`][groveyard.Buzzer.beep] uses the same shield for the same
-reason at device scale: the write that silences the buzzer runs shielded from
-inside a `finally`, so a *second* cancellation (a repeated `Task.cancel()`, a
-collapsing task group) cannot abort the silencing write itself and leave the
-buzzer sounding with no task left to stop it. A transport failure during that
-write is logged rather than allowed to replace the cancellation — swallowing
-a `CancelledError` would break every enclosing task group's bookkeeping.
+[`Buzzer.beep()`][groveyard.Buzzer.beep] does the same at device scale. A
+cancellation at any point, including during the write that starts the sound, runs
+the silencing write uninterruptibly under the device lock, so a *second*
+cancellation cannot leave the buzzer sounding. A transport failure during that
+write is logged rather than allowed to replace the cancellation — swallowing a
+`CancelledError` would break every enclosing task group's bookkeeping.
 
 ### Caches are written only after the traffic succeeds
 
 `Led._brightness`, `Dht._last_reading`, `Ultrasonic._last_distance_cm`,
 `RgbLcd._rows` / `_color` — every cached value in the driver layer is
 assigned *after* the corresponding bus call returns successfully, never
-before. A cancelled or failed operation therefore leaves the cache reporting
-the last value that was actually true of the hardware, not a value the write
-never reached.
+before. A failed operation therefore leaves the cache reporting the last value
+that was confirmed, not a value the write never reached.
 
 ## The lifecycle lock
 

@@ -6,6 +6,7 @@ import asyncio
 
 import pytest
 
+from gates import GatedTransport, cancel_repeatedly, settle_loop
 from groveyard.board import Board
 from groveyard.devices.base import AnalogInputDevice, DigitalOutputDevice
 from groveyard.errors import (
@@ -16,7 +17,7 @@ from groveyard.errors import (
     TransportError,
 )
 from groveyard.ports import AnalogPort, DigitalPort, PinMode
-from groveyard.protocol.commands import DHT_SETTLE_SECONDS, ULTRASONIC_SETTLE_SECONDS, BridgeCommand
+from groveyard.protocol.commands import DHT_SETTLE_SECONDS, DIGITAL_LOW, ULTRASONIC_SETTLE_SECONDS, BridgeCommand
 from groveyard.testing.firmware import FakeBridgeFirmware
 from groveyard.transport.fake import FakeTransport
 
@@ -216,3 +217,252 @@ async def test_a_closed_transport_refuses_new_sessions(transport: FakeTransport,
     with pytest.raises(TransportError):
         async with transport.session():
             pass
+
+
+@pytest.mark.parametrize("cancellations", [1, 2, 3])
+async def test_a_repeatedly_cancelled_disconnect_still_shuts_everything_down(
+    firmware: FakeBridgeFirmware,
+    cancellations: int,
+) -> None:
+    """One cancellation must not use up the protection: the sweep survives any number."""
+    transport = GatedTransport(responder=firmware)
+    board = Board(transport)
+    await board.connect()
+    ports = (DigitalPort.D3, DigitalPort.D6, DigitalPort.D8)
+    relays = [DigitalOutputDevice(board, port) for port in ports]
+    for relay in relays:
+        await relay.on()
+
+    with transport.hold(BridgeCommand.DIGITAL_WRITE, ports[0], DIGITAL_LOW) as gate:
+        task = asyncio.create_task(board.disconnect())
+        await gate.reached()
+        await cancel_repeatedly(task, cancellations)
+        assert not task.done()
+        assert transport.is_open
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert {port: firmware.digital_outputs[port] for port in ports} == dict.fromkeys(ports, DIGITAL_LOW)
+    assert all(relay.is_closed and not relay.is_on for relay in relays)
+    assert not board.is_connected
+    assert not transport.is_open
+
+
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_a_task_waiting_for_the_bus_is_cancelled_promptly(
+    firmware: FakeBridgeFirmware,
+    cancellations: int,
+) -> None:
+    """Only a transaction that owns the bus is uninterruptible; the queue is not."""
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        with transport.hold(BridgeCommand.DHT_READ) as gate:
+            reader = asyncio.create_task(board.dht_read(DigitalPort.D7))
+            await gate.reached()
+            waiter = asyncio.create_task(board.digital_write(DigitalPort.D4, 1))
+            await settle_loop()
+
+            await cancel_repeatedly(waiter, cancellations)
+
+            assert waiter.cancelled()
+            assert not reader.done()
+        await reader
+        await settle_loop()
+        assert DigitalPort.D4 not in firmware.digital_outputs
+        assert not any(frame[0] == BridgeCommand.DIGITAL_WRITE for frame in firmware.commands)
+        await board.digital_write(DigitalPort.D4, 1)
+        assert firmware.digital_outputs[DigitalPort.D4] == 1
+
+
+async def test_a_bus_fault_during_a_cancelled_exchange_becomes_the_cause(firmware: FakeBridgeFirmware) -> None:
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        with transport.hold(BridgeCommand.DHT_READ) as gate:
+            reader = asyncio.create_task(board.dht_read(DigitalPort.D7))
+            await gate.reached()
+            transport.queue_reply(b"")  # the wrong length: the read fails as a bus fault
+            await cancel_repeatedly(reader, 2)
+            assert not reader.done()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await reader
+        assert isinstance(caught.value.__cause__, TransportError)
+        assert await board.digital_read(DigitalPort.D2) == 0
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_cancelled_connect_closes_the_bus(transport: FakeTransport, cancels: int) -> None:
+    """Nobody will disconnect a board that never connected, so connect must clean up."""
+    board = Board(transport)
+    task = asyncio.create_task(board.connect())
+    await wait_for_events(transport, 1)
+    for _ in range(cancels):
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not board.is_connected
+    assert not transport.is_open
+    async with board:
+        assert board.is_connected
+
+
+async def test_a_failing_close_does_not_replace_a_cancelled_connect(
+    transport: FakeTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing_close() -> None:
+        raise TransportError("close failed")
+
+    monkeypatch.setattr(transport, "close", failing_close)
+    task = asyncio.create_task(Board(transport).connect())
+    await wait_for_events(transport, 1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_cancelled_write_that_landed_is_recorded() -> None:
+    """The cache must follow the hardware, or toggle() repeats the same level."""
+    firmware = FakeBridgeFirmware()
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        relay = DigitalOutputDevice(board, DigitalPort.D8)
+        with transport.hold(BridgeCommand.DIGITAL_WRITE, DigitalPort.D8) as gate:
+            task = asyncio.create_task(relay.on())
+            await gate.reached()
+            task.cancel()
+            await settle_loop()
+            assert not task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert firmware.digital_outputs[DigitalPort.D8] == 1
+        assert relay.is_on
+        assert await relay.toggle() is False
+        assert firmware.digital_outputs[DigitalPort.D8] == 0
+
+
+async def test_a_write_cancelled_before_it_was_sent_is_not_recorded() -> None:
+    transport = GatedTransport(responder=FakeBridgeFirmware())
+    async with Board(transport) as board:
+        relay = DigitalOutputDevice(board, DigitalPort.D8)
+        async with transport.session():
+            task = asyncio.create_task(relay.on())
+            await settle_loop()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not relay.is_on
+
+
+class _TimeLimitedRelay(DigitalOutputDevice):
+    """An actuator whose shutdown uses a timeout, as a user's driver may."""
+
+    timed_out = False
+
+    async def _shutdown_locked(self) -> None:
+        try:
+            async with asyncio.timeout(0.01):
+                await asyncio.Event().wait()
+        except TimeoutError:
+            self.timed_out = True
+        await super()._shutdown_locked()
+
+
+async def test_a_device_shutdown_may_use_a_timeout(transport: FakeTransport) -> None:
+    board = Board(transport)
+    await board.connect()
+    device = _TimeLimitedRelay(board, DigitalPort.D8)
+    await device.on()
+
+    async with asyncio.timeout(5.0):
+        await board.disconnect()
+
+    assert device.timed_out
+    assert not device.is_on
+
+
+def test_a_disconnect_caught_by_loop_teardown_still_switches_everything_off() -> None:
+    """``asyncio.run`` cancels every task directly, as a second Ctrl-C does."""
+    firmware = FakeBridgeFirmware()
+    transport = FakeTransport(responder=firmware)
+    background: set[asyncio.Task[None]] = set()
+    devices: list[DigitalOutputDevice] = []
+
+    async def main() -> None:
+        board = Board(transport)
+        await board.connect()
+        for port in (DigitalPort.D3, DigitalPort.D6):
+            devices.append(DigitalOutputDevice(board, port))
+            await devices[-1].on()
+        marker = len(transport.events)
+        background.add(asyncio.create_task(board.disconnect()))
+        await wait_for_events(transport, marker + 1)
+
+    asyncio.run(main())
+
+    assert firmware.digital_outputs[DigitalPort.D3] == 0
+    assert firmware.digital_outputs[DigitalPort.D6] == 0
+    assert all(device.is_closed for device in devices)
+    assert not transport.is_open
+
+
+async def test_a_failed_write_is_not_recorded(
+    board: Board,
+    firmware: FakeBridgeFirmware,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relay = DigitalOutputDevice(board, DigitalPort.D8)
+    await relay.off()
+
+    def fail(address: int, payload: bytes) -> None:
+        raise TransportError("injected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(firmware, "observe_write", fail)
+        with pytest.raises(TransportError):
+            await relay.on()
+    assert not relay.is_on
+
+
+def test_ultrasonic_settle_outlasts_the_firmware_echo_timeout() -> None:
+    assert ULTRASONIC_SETTLE_SECONDS > 0.075
+
+
+class _BrokenRelay(DigitalOutputDevice):
+    """An actuator whose shutdown raises whatever the test asks for."""
+
+    error: BaseException
+    attempts = 0
+
+    async def _shutdown_locked(self) -> None:
+        self.attempts += 1
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [(RuntimeError("bug"), 1), (TimeoutError(), 1), (asyncio.CancelledError(), 2)],
+)
+async def test_a_broken_device_does_not_strand_the_ones_after_it(
+    transport: FakeTransport,
+    firmware: FakeBridgeFirmware,
+    error: BaseException,
+    attempts: int,
+) -> None:
+    board = Board(transport)
+    await board.connect()
+    broken = _BrokenRelay(board, DigitalPort.D2)
+    broken.error = error
+    relay = DigitalOutputDevice(board, DigitalPort.D4)
+    await relay.on()
+
+    await board.disconnect()
+
+    assert broken.attempts == attempts
+    assert relay.is_closed
+    assert firmware.digital_outputs[DigitalPort.D4] == 0
+    assert not transport.is_open

@@ -6,7 +6,7 @@ triggers the ping, times the echo with a bounded ``pulseIn`` and returns the
 distance in centimetres as a big-endian 16-bit word (``docs/protocol.md``
 section 3).
 
-The ~50 ms the firmware needs sits inside the bus session in
+The 80 ms wait for the firmware sits inside the bus session in
 :class:`~groveyard.protocol.bridge.BridgeProtocol`, so this driver never sleeps.
 What it adds is device-level meaning: the sensor's usable range, and the cached
 last distance.
@@ -41,12 +41,13 @@ class Ultrasonic(BridgedDevice[DigitalPort]):
     :meth:`~groveyard.devices.base.BridgedDevice._ensure_mode_locked`.
 
     Out-of-range results are reported as *absence of a measurement*, not as an
-    error: the firmware's echo timeout yields ``0`` when nothing is in front of the
-    sensor, and readings outside ``3..400 cm`` are physically meaningless
-    (``docs/protocol.md`` section 3). "Nothing in range" is a normal, expected
-    outcome for a ranger, so :meth:`read_distance_cm` returns ``None`` for it while
-    :meth:`read_raw_distance_cm` still exposes exactly what the board said.
-    Genuine faults keep raising, as everywhere else in the library.
+    error: with no echo the sensor ends its pulse late, which reads as about 505 cm,
+    a sensor that does not answer at all reads as ``0``, and readings outside
+    ``3..400 cm`` are physically meaningless (``docs/protocol.md`` section 3).
+    "Nothing in range" is a normal, expected outcome for a ranger, so
+    :meth:`read_distance_cm` returns ``None`` for it while
+    :meth:`read_raw_distance_cm` still exposes exactly what the board said. Genuine
+    faults keep raising, as everywhere else in the library.
 
     Distances are whole centimetres because that is the firmware's own resolution:
     it divides the echo duration down to an integer before sending it.
@@ -88,7 +89,7 @@ class Ultrasonic(BridgedDevice[DigitalPort]):
     async def read_distance_cm(self) -> int | None:
         """Ping and return the distance to the nearest obstacle.
 
-        The measurement takes about 50 ms, which the protocol layer waits for
+        The measurement takes about 80 ms, which the protocol layer waits for
         inside the bus session (``docs/protocol.md`` section 3).
 
         Returns:
@@ -108,8 +109,9 @@ class Ultrasonic(BridgedDevice[DigitalPort]):
     async def read_raw_distance_cm(self) -> int:
         """Ping and return exactly what the firmware reported, ungated.
 
-        Useful for diagnostics: ``0`` shows the echo timed out, and an absurdly
-        large value shows the ranger is mis-wired or the reply was mistimed. The
+        Useful for diagnostics: ``0`` shows that the sensor did not answer (it
+        is disconnected or mis-wired), and a value above 400, typically about 505,
+        that no echo came back. The
         cache is updated the same way as for :meth:`read_distance_cm`, so the two
         methods can be mixed freely.
 

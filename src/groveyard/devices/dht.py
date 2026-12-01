@@ -3,7 +3,7 @@
 The DHT family speaks a timing-critical single-wire protocol that the Raspberry
 Pi cannot service reliably from Python. The bridge firmware therefore does the
 whole exchange itself: command ``40`` takes the pin and the sensor variant, waits
-its ~250 ms, and hands back two little-endian ``float32`` values
+its ~275 ms, and hands back two little-endian ``float32`` values
 (``docs/protocol.md`` section 3 and "DHT decoding").
 
 Everything below the driver is already handled elsewhere and is deliberately not
@@ -75,7 +75,7 @@ class Dht(BridgedDevice[DigitalPort]):
     variant is passed per command instead, which is also why the firmware needs it
     on every read.
 
-    A reading takes roughly 250 ms, and the sensors themselves only refresh every
+    A reading takes roughly 350 ms, and the sensors themselves only refresh every
     one to two seconds, so callers should poll slowly and use
     :attr:`last_reading` in between.
 
@@ -125,8 +125,9 @@ class Dht(BridgedDevice[DigitalPort]):
     async def read(self) -> DhtReading:
         """Measure temperature and humidity.
 
-        Takes about 250 ms, of which the settle delay happens inside the bus
-        session (``docs/protocol.md`` section 3). The protocol layer gates the
+        Takes about 350 ms, of which the settle delay happens inside the bus
+        session (``docs/protocol.md`` section 3), so all other bus traffic waits
+        for it. The protocol layer gates the
         result, so a returned reading is always a plausible one and a failed
         single-wire exchange surfaces as ``DeviceNotReadyError`` instead.
 

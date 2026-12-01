@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
 from groveyard.errors import TransportError
 from groveyard.transport.base import BusSession, RetryPolicy, Transport
+from groveyard.uninterruptible import Uninterruptible
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -178,14 +179,18 @@ class SMBusSession(BusSession):
         for attempt in range(1, self._retry_policy.attempts + 1):
             delay = self._retry_policy.delay_before(attempt)
             if delay:
-                await asyncio.sleep(delay)
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError as cancellation:
+                    # Tell the driver that a write had already failed.
+                    raise cancellation from last_error
             try:
-                # Shielded on purpose: a cancelled `to_thread` returns immediately
-                # while the worker thread keeps driving the ioctl. Abandoning it
-                # would release the bus lock with a transfer still on the wire,
-                # and the next task's reply would collide with ours. The shielded
-                # region is bounded by the ioctl, not by user-controlled time.
-                await asyncio.shield(asyncio.to_thread(operation, *args))
+                # A cancelled `to_thread` returns immediately while the worker
+                # thread keeps driving the ioctl. Abandoning it would release the
+                # bus lock with a transfer still on the wire, and the next task's
+                # reply would collide with ours. The delay this adds to a
+                # cancellation is bounded by the ioctl, not by user-controlled time.
+                await Uninterruptible.run(asyncio.to_thread(operation, *args))
             except OSError as error:
                 last_error = error
             else:
@@ -306,12 +311,18 @@ class SMBusTransport(Transport):
         "reserved" for the rest of the process.
 
         Idempotent: closing an already-closed transport does nothing.
+
+        Raises:
+            TransportError: If the operating system reported an error on close.
         """
         bus, self._bus = self._bus, None
         self._messages = None
         if bus is not None:
             try:
                 await asyncio.to_thread(bus.close)
+            except OSError as error:
+                msg = f"I2C bus {self._bus_number} did not close cleanly"
+                raise TransportError(msg) from error
             finally:
                 self._release_bus_number()
 

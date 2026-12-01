@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from groveyard.errors import TransportError
+from groveyard.uninterruptible import Uninterruptible
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -87,7 +88,9 @@ class BusSession(ABC):
     A session is handed out by :meth:`Transport.session` while the bus lock is
     held, and must not be used after the surrounding ``async with`` block exits.
     Implementations translate these calls into real I2C traffic or record them for
-    tests.
+    tests. They may run in a task that ignores cancellation, so every call must be
+    bounded in time and must not use :func:`asyncio.timeout`,
+    :func:`asyncio.wait_for` or :class:`asyncio.TaskGroup`.
     """
 
     @abstractmethod
@@ -176,25 +179,32 @@ class Transport(ABC):
         already in flight and two concurrent calls cannot both build a handle.
         Calling this on an already-open transport is a no-op.
 
+        An attempt that has started is finished before a cancellation is delivered,
+        so a handle can never be lost in a worker thread; a cancelled caller may
+        therefore find the transport open and should :meth:`close` it.
+
         Raises:
             TransportError: If the bus cannot be opened.
         """
         async with self._bus_lock:
-            await self._open()
+            await Uninterruptible.run(self._open())
 
     async def close(self) -> None:
         """Release the underlying bus handle.
 
         Runs under the bus lock, so the handle is never pulled out from under an
         in-flight transaction. Calling this on an already-closed transport is a
-        no-op.
+        no-op. Once started it finishes even if the caller is cancelled.
         """
         async with self._bus_lock:
-            await self._close()
+            await Uninterruptible.run(self._close())
 
     @abstractmethod
     async def _open(self) -> None:
         """Build the bus handle. Called with the bus lock held.
+
+        Runs in a task that ignores cancellation; see :class:`BusSession` for what
+        that rules out.
 
         Raises:
             TransportError: If the bus cannot be opened.
@@ -202,7 +212,11 @@ class Transport(ABC):
 
     @abstractmethod
     async def _close(self) -> None:
-        """Release the bus handle. Called with the bus lock held."""
+        """Release the bus handle. Called with the bus lock held.
+
+        Runs in a task that ignores cancellation; see :class:`BusSession` for what
+        that rules out.
+        """
 
     @abstractmethod
     def _create_session(self) -> BusSession:
