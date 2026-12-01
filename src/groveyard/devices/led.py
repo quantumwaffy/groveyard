@@ -80,7 +80,8 @@ class Led(DigitalOutputDevice):
 
         Read from the cache, so it costs no bus traffic. It reflects the last
         *successful* write: a failed write leaves the previous value in place
-        rather than claiming a state the hardware is not in.
+        rather than claiming a state the hardware is not in. A write that
+        reached the board is recorded even if its task was cancelled meanwhile.
         """
         return self._brightness
 
@@ -124,9 +125,30 @@ class Led(DigitalOutputDevice):
         self._require_open()
         await self._ensure_mode_locked(PinMode.OUTPUT)
         duty = self._to_duty(value)
-        await self._board.analog_write(self._port, duty)
+        await self._board.analog_write(
+            self._port,
+            duty,
+            on_written=lambda: self._record_brightness(value, duty),
+        )
+
+    def _record_brightness(self, value: float, duty: int) -> None:
+        """Cache a brightness the board has accepted. Lock held.
+
+        Args:
+            value: Brightness ratio in ``0.0..1.0``.
+            duty: The duty cycle it was scaled to.
+        """
         self._brightness = value
         self._is_on = duty > PWM_OFF_DUTY
+
+    def _record_state(self, *, state: bool) -> None:
+        """Cache a level the board has accepted, as a brightness. Lock held.
+
+        Args:
+            state: ``True`` for full brightness, ``False`` for dark.
+        """
+        super()._record_state(state=state)
+        self._brightness = MAX_BRIGHTNESS if state else MIN_BRIGHTNESS
 
     async def _set_state_locked(self, *, state: bool) -> None:
         """Switch the LED fully on or fully off. Lock held.
@@ -153,7 +175,6 @@ class Led(DigitalOutputDevice):
         stops any PWM the firmware was generating.
         """
         await super()._shutdown_locked()
-        self._brightness = MIN_BRIGHTNESS
 
     def _to_duty(self, value: float) -> int:
         """Scale a brightness ratio to the firmware's 8-bit duty cycle.

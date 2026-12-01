@@ -89,8 +89,44 @@ analog `0..2`). "Returns" is the payload **after** the echo byte is stripped.
 | Digital write | `2` | `[2, pin, value, 0]` | — | — | **No reply.** `value` `0`/`1`. LED/buzzer/relay on–off. |
 | Analog read | `3` | `[3, pin, 0, 0]` | 2 | `hi*256 + lo`, range `0..1023` | 10-bit ADC. Light/sound/rotary. |
 | Analog write (PWM) | `4` | `[4, pin, value, 0]` | — | — | **No reply.** `value` `0..255` duty cycle. LED brightness. |
-| Ultrasonic read | `7` | `[7, pin, 0, 0]` | 2 | distance in **cm**, `hi*256+lo` | **Needs ~50 ms** before the read. Range 3–400 cm. |
-| DHT read | `40` | `[40, pin, type, 0]` | 8 | two `float32` LE: `[temp_C, humidity_%]` | `type`: `0` = DHT11 (blue), `1` = DHT22 (white). **Slow (~250 ms class).** Validate range; reject `NaN`. |
+| Ultrasonic read | `7` | `[7, pin, 0, 0]` | 2 | distance in **cm**, `hi*256+lo` | **Wait 80 ms** before the read (see *Ultrasonic timing*). Range 3–400 cm. |
+| DHT read | `40` | `[40, pin, type, 0]` | 8 | two `float32` LE: `[temp_C, humidity_%]` | `type`: `0` = DHT11 (blue), `1` = DHT22 (white). **Slow: the measurement takes ~275 ms; wait 350 ms before the read** (see *DHT timing*). Validate range; reject `NaN`. |
+
+### Ultrasonic timing
+
+While it times the echo the firmware answers `23` and **silently discards** other
+commands. Measured on firmware 1.4.0:
+
+| Situation | Reported distance | Not ready at | Ready from |
+|-----------|------------------:|-------------:|-----------:|
+| Obstacle | 29-30 cm | - | 5 ms |
+| Wall | 209-211 cm | 10 ms | 20 ms |
+| Sensor covered, no echo | 505-506 cm | 20 ms | 30 ms |
+| No sensor answering on the port | `0` | 50 ms | 60 ms |
+
+A working sensor therefore answers within 30 ms; it ends the pulse itself when no
+echo returns. Only a silent one (disconnected, faulty) makes the firmware wait out
+its nominal 75 ms timeout. 80 ms covers that too, so a dead ranger cannot make other
+devices lose writes.
+
+### DHT timing
+
+The firmware holds the line high for 250 ms, sends a 20 ms start pulse and then
+clocks the bits in: **about 275 ms** in total. A read issued before that finishes
+returns `23`, and retrying is not a substitute for waiting: the bus is released
+between attempts. A command from another task that arrives while the measurement
+is still running is **silently discarded** by the firmware; one that arrives after
+it replaces the DHT command before its result is collected. The bus must therefore
+stay claimed for the whole wait, even if the task that asked is cancelled. On the
+same board, releasing it 30–240 ms into a measurement lost the writes that followed.
+
+Measured on a Raspberry Pi 4 with firmware 1.4.0 and a DHT11, 12 reads per row:
+
+| Wait before read | Other bus traffic | Successful reads | Duration |
+|-----------------:|-------------------|-----------------:|---------:|
+| 0.25 s | yes | 0 / 12 | 1.40 s |
+| 0.35 s | no | 12 / 12 | 0.36 s |
+| 0.35 s | yes | 12 / 12 | 0.36 s |
 
 ### DHT decoding
 
@@ -109,8 +145,12 @@ The 16×2 RGB-backlight LCD is **two controllers at two addresses** on the same 
   - Command: `write_byte_data(0x3e, 0x80, cmd)`.
   - Data (one character): `write_byte_data(0x3e, 0x40, ord(char))`.
   - Useful commands: `0x01` clear, `0x02` return-home, `0x08|0x04` display-on/no-cursor,
-    `0x28` two-line mode, `0xC0` move to start of second line,
+    `0x28` two-line mode, `0x06` entry mode (cursor right, no display shift), `0xC0` move to start of second line,
     `0x40 | (slot << 3)` select CGRAM slot for a custom glyph (slots `0..7`).
+  - Neither `clear` nor `home` restores the function set, display control or a
+    shifting entry mode; only sending them again does. Seen on hardware: in one-line
+    mode with the display off, writes are acknowledged but the top row shows solid
+    blocks; after `0x07` text written later appears shifted until `0x06` is sent.
   - After `clear`/`home` the controller needs a short settle (~50 ms) before more writes.
 - **RGB backlight controller** — address `0x62`.
   - Init once: write `0x00→reg0`, `0x00→reg1`, `0xAA→reg0x08`.

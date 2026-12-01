@@ -26,11 +26,17 @@ Every public method acquires the lock and delegates to a ``*_locked`` helper;
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Final
 
 from groveyard.devices.base import I2CDevice
+from groveyard.errors import TransportError
+from groveyard.uninterruptible import Uninterruptible
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from groveyard.board import Board
     from groveyard.transport.base import BusSession
 
@@ -70,6 +76,13 @@ COMMAND_DISPLAY_ON: Final[int] = DISPLAY_CONTROL | DISPLAY_ON_FLAG
 COMMAND_TWO_LINE_MODE: Final[int] = 0x28
 """Function set: 4-bit interface, two display lines, 5x8 font."""
 
+COMMAND_ENTRY_MODE: Final[int] = 0x06
+"""Entry mode: the cursor moves right after each character, the display stays put.
+
+Neither *clear* nor *return home* resets a display left shifting on every write, so
+initialisation sets this explicitly (``docs/protocol.md`` section 4).
+"""
+
 COMMAND_SECOND_ROW: Final[int] = 0xC0
 """Move the cursor to the first cell of the bottom row."""
 
@@ -103,6 +116,9 @@ CLEAR_SETTLE_SECONDS: Final[float] = 0.05
 The controller ignores traffic while it rewrites its DDRAM, so a character sent
 too early is simply lost (``docs/protocol.md`` section 4).
 """
+
+SETTLING_COMMANDS: Final[frozenset[int]] = frozenset({COMMAND_CLEAR, COMMAND_RETURN_HOME})
+"""Commands after which the text controller needs :data:`CLEAR_SETTLE_SECONDS`."""
 
 COLUMN_COUNT: Final[int] = 16
 """Number of character cells in one row."""
@@ -142,13 +158,25 @@ class RgbLcd(I2CDevice):
     """The 16x2 Grove LCD with an RGB backlight, on the shared I2C port.
 
     The driver keeps two pieces of state: the text it last painted and the
-    backlight colour it last commanded. Both are updated only after the
-    corresponding bus traffic succeeded, so a failed or cancelled write never
-    leaves the cache claiming something the panel is not showing.
+    backlight colour it last commanded. Both are updated only once the
+    corresponding bus traffic has succeeded, so neither ever claims a write that
+    did not complete. Clearing and setting the colour are short enough to be
+    finished even when the caller is cancelled, which keeps the cache in step with
+    the panel; painting the rows is not, and stays cancellable.
+
+    The text controller is never addressed while it may still be settling: a
+    settle cut short by a cancellation is remembered, and the next operation that
+    talks to the text controller waits it out first.
 
     Text is written as two full rows: every row is padded to 16 cells, which makes
     a write self-contained (no leftovers from a longer previous message) and means
     the display repairs itself after an interrupted write.
+
+    The controllers are configured once, on first use. The panel gives no feedback:
+    writes keep succeeding even if a controller has lost its configuration, so the
+    driver cannot notice that the display is showing the wrong thing. An
+    application that has reason to believe so calls :meth:`reinitialise`, which
+    repeats the configuration and restores the cached colour and text.
 
     Example:
         ```python
@@ -173,6 +201,8 @@ class RgbLcd(I2CDevice):
         """
         super().__init__(board)
         self._initialised = False
+        self._backlight_touched = False
+        self._settle_pending = False
         self._rows: DisplayRows = ("", "")
         self._color: BacklightColor = DEFAULT_COLOR
 
@@ -181,8 +211,12 @@ class RgbLcd(I2CDevice):
         """The two rows of text this driver last painted, top row first.
 
         Characters the panel cannot render have already been substituted and the
-        rows truncated to 16 columns, so this is what is actually on the display.
-        Trailing padding is not included.
+        rows truncated to 16 columns. Trailing padding is not included.
+
+        This is the driver's record of its last successful paint, not a reading of
+        the panel, which cannot be read back. It survives :meth:`reinitialise`; if
+        that call is interrupted the panel may be blank while this still holds the
+        text the next operation will restore.
         """
         return self._rows
 
@@ -201,15 +235,20 @@ class RgbLcd(I2CDevice):
         return self._color
 
     async def initialise(self) -> None:
-        """Configure both controllers and clear the panel.
+        """Configure both controllers and clear the panel, unless already done.
 
-        Sends display-on/no-cursor, two-line mode and clear to the text controller,
+        Sends display-on/no-cursor, two-line mode, entry mode and clear to the text
+        controller,
         puts the backlight controller into PWM mode and applies the cached colour
         (:data:`DEFAULT_COLOR` until :meth:`set_color` says otherwise). Idempotent:
-        the sequence runs once per device and later calls do no bus traffic at all.
-        Calling it is optional — every other operation initialises on demand.
+        once the sequence has completed, later calls do no bus traffic at all — use
+        :meth:`reinitialise` to force it. Calling it is optional — every other
+        operation initialises on demand.
 
-        Takes at least :data:`CLEAR_SETTLE_SECONDS` (50 ms) because of the clear.
+        Takes at least :data:`CLEAR_SETTLE_SECONDS` (50 ms) because of the clear,
+        and as much again if an earlier operation's settle is still pending.
+        If it is completing an interrupted :meth:`reinitialise` it also repaints
+        the cached text, with that method's timing.
 
         Raises:
             DeviceClosedError: If the device has been closed.
@@ -220,12 +259,45 @@ class RgbLcd(I2CDevice):
             self._require_open()
             await self._ensure_initialised_locked()
 
+    async def reinitialise(self) -> None:
+        """Run the full initialisation sequence again and restore the panel.
+
+        For an application that has reason to believe the panel no longer shows
+        what was written to it. The driver cannot detect that itself, because
+        writes to the panel still succeed. Unlike :meth:`initialise` this always
+        sends the sequence of ``docs/protocol.md`` section 4, then restores the
+        cached colour and text. On a panel that was never initialised it is simply
+        the first initialisation.
+
+        The panel blanks briefly while the sequence runs. The whole operation is
+        one critical section, so concurrent writers wait for it. If it fails or is
+        cancelled, :attr:`rows` and :attr:`color` are kept and the next operation
+        runs the sequence again and restores them.
+
+        Takes at least :data:`CLEAR_SETTLE_SECONDS` (50 ms) because of the clear,
+        and as much again (100 ms) for the return-home when there is text to
+        restore. A settle left pending by a cancelled operation adds another 50 ms
+        up front. The bus stays free for other devices during every wait.
+
+        Raises:
+            DeviceClosedError: If the device has been closed.
+            NotConnectedError: If the board is not connected.
+            TransportError: If the bus itself failed.
+        """
+        async with self._lock:
+            self._require_open()
+            self._initialised = False
+            await self._ensure_initialised_locked()
+
     async def clear(self) -> None:
         """Erase the display and move the cursor back to the top-left cell.
 
-        Waits :data:`CLEAR_SETTLE_SECONDS` (50 ms) inside the transaction, as the
-        controller drops anything sent while it is clearing
-        (``docs/protocol.md`` section 4).
+        Waits :data:`CLEAR_SETTLE_SECONDS` (50 ms) after the transaction, with the
+        bus free, as the controller drops anything sent while it is clearing
+        (``docs/protocol.md`` section 4). A settle left pending by a cancelled
+        operation is waited out first. Once the clear is being sent, a
+        cancellation is delivered only after it has been sent and recorded; the
+        waits, for the bus and for the controller, are cancellable.
 
         Raises:
             DeviceClosedError: If the device has been closed.
@@ -246,7 +318,9 @@ class RgbLcd(I2CDevice):
         character ROM is not Unicode, so rendering them would be misleading.
 
         The whole repaint happens under the device lock, so concurrent writers
-        cannot mix their characters.
+        cannot mix their characters. It takes at least
+        :data:`CLEAR_SETTLE_SECONDS` (50 ms) because of the return-home, and as
+        much again if an earlier operation's settle is still pending.
 
         Args:
             first: Text for the top row. Longer than 16 characters is truncated.
@@ -284,6 +358,11 @@ class RgbLcd(I2CDevice):
     async def set_color(self, red: int, green: int, blue: int) -> None:
         """Set the backlight colour.
 
+        Addresses only the backlight controller once the panel is initialised, so
+        it never waits for the text controller to settle. Once the bus is ours all
+        three channels are written even if the caller is cancelled meanwhile; the
+        cancellation is delivered afterwards.
+
         Args:
             red: Red channel, ``0..255``.
             green: Green channel, ``0..255``.
@@ -306,36 +385,73 @@ class RgbLcd(I2CDevice):
             await self._set_color_locked(color)
 
     async def _shutdown_locked(self) -> None:
-        """Leave the panel blank and dark. Called with the lock held.
+        """Leave the panel dark and blank. Called with the lock held.
 
         A crashed application must not leave a lit display showing stale text, so
-        closing clears the text and drives all three backlight channels to zero.
+        closing drives all three backlight channels to zero and clears the text.
+        The backlight goes first, so a text controller that does not answer cannot
+        keep the panel lit; a backlight failure in turn does not stop the clear
+        from being attempted before it is reported. A settle left pending by a
+        cancelled operation is waited out only after the backlight is dark. The
+        final wait lets the controller settle before the port can be claimed again.
 
-        A panel that was never initialised is already in its safe state — it is
-        blank and dark — so closing it does nothing at all. Initialising it just
-        to blank it would switch the display *on* for one transaction and cost two
-        controller settles. The caches are updated only after the traffic has
-        succeeded, so a failed shutdown never reports a dark panel that is still
-        lit.
+        A panel whose backlight controller was never written to is already in its
+        safe state — it is blank and dark — so closing it sends nothing; it only
+        waits out a settle left pending by an interrupted initialisation.
+        Initialising it just to blank it would switch the display *on* for one
+        transaction and cost two controller settles. This deliberately does not
+        ask whether initialisation *completed*: an interrupted first
+        initialisation or :meth:`reinitialise` can leave the panel lit.
+
+        Each cache is updated as soon as its own traffic has succeeded, so a failed
+        or cancelled shutdown never reports a dark panel that is still lit, nor
+        text that is already gone. A cancelled shutdown leaves the device open and
+        can simply be run again.
+
+        Raises:
+            NotConnectedError: If the board has already been disconnected.
+            TransportError: If the bus itself failed. If both controllers failed,
+                this is the text controller's error, with the backlight's as its
+                context.
+        """
+        if not self._backlight_touched:
+            await self._settle_controller_locked()
+            self._rows = ("", "")
+            self._color = BACKLIGHT_OFF
+            return
+        try:
+            async with self._board.bus_session() as session:
+                await Uninterruptible.run(self._apply_color(session, BACKLIGHT_OFF))
+        except TransportError:
+            # Not a ``finally``: a cancellation must not start more bus traffic,
+            # whose failure would then replace it.
+            await self._erase_before_release_locked()
+            raise
+        await self._erase_before_release_locked()
+
+    async def _erase_before_release_locked(self) -> None:
+        """Erase the text, and settle the controller even if that fails. Lock held.
+
+        The port is released after a failure too, and a failed clear may still have
+        reached the controller; the next driver cannot know that it has to wait.
 
         Raises:
             NotConnectedError: If the board has already been disconnected.
             TransportError: If the bus itself failed.
         """
-        if not self._initialised:
-            self._rows = ("", "")
-            self._color = BACKLIGHT_OFF
-            return
-        async with self._board.bus_session() as session:
-            await self._send_command(session, COMMAND_CLEAR)
-        await self._wait_for_controller()
-        async with self._board.bus_session() as session:
-            await self._send_color(session, BACKLIGHT_OFF)
-        self._rows = ("", "")
-        self._color = BACKLIGHT_OFF
+        try:
+            await self._erase_locked()
+        except TransportError:
+            await self._settle_controller_locked()
+            raise
 
-    async def _wait_for_controller(self) -> None:
-        """Give the HD44780 time to finish a clear or a return-home.
+    async def _settle_controller_locked(self) -> None:
+        """Wait out a pending clear or return-home, if there is one. Lock held.
+
+        Called after every settling command, and before anything else is sent to
+        the text controller — which is a no-op unless an earlier wait was cut
+        short. The pending flag is reset only once the wait has completed, so a
+        cancelled wait is served in full by the next caller.
 
         Deliberately **not** a ``session.settle``: unlike a bridged command, no
         reply is waiting to be collected at an address, so nothing about this
@@ -348,10 +464,13 @@ class RgbLcd(I2CDevice):
         it stays observable: the fake transport records it instead of paying for
         it, which keeps tests both honest about timing and fast.
         """
+        if not self._settle_pending:
+            return
         await self._board.wait(CLEAR_SETTLE_SECONDS)
+        self._settle_pending = False
 
     async def _ensure_initialised_locked(self) -> None:
-        """Run the power-on sequence unless it has already run. Lock held.
+        """Run the power-on sequence unless it has already completed. Lock held.
 
         The cached flag is what makes initialisation idempotent, and the device
         lock is what makes reading and setting that flag race-free.
@@ -361,37 +480,68 @@ class RgbLcd(I2CDevice):
         await self._initialise_locked()
 
     async def _initialise_locked(self) -> None:
-        """Configure both controllers in one transaction. Lock held.
+        """Configure both controllers and restore the cached state. Lock held.
 
         The order follows ``docs/protocol.md`` section 4: display on, two-line
-        mode, clear, then the backlight controller's mode registers and the cached
-        colour. The flag is set only after the transaction completed, so a
-        cancelled initialisation is simply retried on the next operation (every
-        command in the sequence is idempotent).
+        mode, entry mode, clear, then the backlight controller's mode registers and the cached
+        colour. The cached rows are then repainted, unless both are empty: the
+        clear has already left the panel showing that. The waits fall between
+        transactions, so the bus is free during them; a settle left pending by an
+        earlier operation is waited out first.
+
+        ``_initialised`` is set last and the cached rows and colour are never
+        changed here, so a failed or cancelled initialisation is simply retried on
+        the next operation (every command in the sequence is idempotent).
+        ``_backlight_touched`` is set before the first backlight write instead,
+        because an interrupted write may still have reached the controller and
+        :meth:`_shutdown_locked` must then darken it.
+
+        Raises:
+            NotConnectedError: If the board is not connected.
+            TransportError: If the bus itself failed.
         """
+        await self._settle_controller_locked()
         async with self._board.bus_session() as session:
             await self._send_command(session, COMMAND_DISPLAY_ON)
             await self._send_command(session, COMMAND_TWO_LINE_MODE)
+            await self._send_command(session, COMMAND_ENTRY_MODE)
             await self._send_command(session, COMMAND_CLEAR)
-        await self._wait_for_controller()
+        await self._settle_controller_locked()
         async with self._board.bus_session() as session:
+            self._backlight_touched = True
             await session.write_register(BACKLIGHT_ADDRESS, BACKLIGHT_MODE1_REGISTER, BACKLIGHT_MODE_NORMAL)
             await session.write_register(BACKLIGHT_ADDRESS, BACKLIGHT_MODE2_REGISTER, BACKLIGHT_MODE_NORMAL)
             await session.write_register(BACKLIGHT_ADDRESS, BACKLIGHT_OUTPUT_REGISTER, BACKLIGHT_OUTPUT_PWM)
             await self._send_color(session, self._color)
-        self._rows = ("", "")
+        if any(self._rows):
+            await self._paint_rows_locked(self._rows)
         self._initialised = True
 
     async def _clear_locked(self) -> None:
-        """Send the clear command and wait for the controller. Lock held."""
+        """Initialise if needed, then erase the text. Lock held."""
         await self._ensure_initialised_locked()
+        with self._distrust_panel_on_failure():
+            await self._erase_locked()
+
+    async def _erase_locked(self) -> None:
+        """Send the clear command and wait for the controller. Lock held.
+
+        Does not initialise the panel. The clear and its cache update cannot be
+        separated by a cancellation, so erased text never lingers in the cache for
+        a later :meth:`reinitialise` to restore. Waiting for the bus and for the
+        controller stays cancellable.
+
+        Raises:
+            NotConnectedError: If the board is not connected.
+            TransportError: If the bus itself failed. The cached rows are kept.
+        """
+        await self._settle_controller_locked()
         async with self._board.bus_session() as session:
-            await self._send_command(session, COMMAND_CLEAR)
-        await self._wait_for_controller()
-        self._rows = ("", "")
+            await Uninterruptible.run(self._apply_clear(session))
+        await self._settle_controller_locked()
 
     async def _write_rows_locked(self, first: str, second: str) -> None:
-        """Repaint both rows in one transaction. Lock held.
+        """Initialise if needed, then repaint and cache both rows. Lock held.
 
         Args:
             first: Text for the top row, before sanitising and truncation.
@@ -399,14 +549,33 @@ class RgbLcd(I2CDevice):
         """
         await self._ensure_initialised_locked()
         rows = (self._prepare_row(first), self._prepare_row(second))
+        with self._distrust_panel_on_failure():
+            await self._paint_rows_locked(rows)
+        self._rows = rows
+
+    async def _paint_rows_locked(self, rows: DisplayRows) -> None:
+        """Send both rows to the text controller, and nothing else. Lock held.
+
+        Neither initialises the panel nor updates the cache, so initialisation
+        itself can use it. A pending settle is waited out first. The return-home
+        and the characters are separate transactions, with the
+        :data:`CLEAR_SETTLE_SECONDS` wait between them taken while the bus is free.
+
+        Args:
+            rows: Sanitised text, each row at most :data:`COLUMN_COUNT` characters.
+
+        Raises:
+            NotConnectedError: If the board is not connected.
+            TransportError: If the bus itself failed.
+        """
+        await self._settle_controller_locked()
         async with self._board.bus_session() as session:
             await self._send_command(session, COMMAND_RETURN_HOME)
-        await self._wait_for_controller()
+        await self._settle_controller_locked()
         async with self._board.bus_session() as session:
             await self._send_row(session, rows[0])
             await self._send_command(session, COMMAND_SECOND_ROW)
             await self._send_row(session, rows[1])
-        self._rows = rows
 
     async def _set_color_locked(self, color: BacklightColor) -> None:
         """Write the three PWM channels in one transaction. Lock held.
@@ -415,12 +584,63 @@ class RgbLcd(I2CDevice):
             color: Already validated ``(red, green, blue)`` triple.
         """
         await self._ensure_initialised_locked()
-        async with self._board.bus_session() as session:
-            await self._send_color(session, color)
+        with self._distrust_panel_on_failure():
+            async with self._board.bus_session() as session:
+                await Uninterruptible.run(self._apply_color(session, color))
+
+    @contextmanager
+    def _distrust_panel_on_failure(self) -> Iterator[None]:
+        """Make the next operation re-initialise the panel if this one fails.
+
+        A failed write leaves the panel in an unknown state: a torn colour, half a
+        row, or no configuration at all if it lost power. Initialising again and
+        restoring the cached state settles all of them. Lock held.
+
+        Yields:
+            Nothing; the panel operation runs inside the block.
+        """
+        try:
+            yield
+        except TransportError:
+            self._initialised = False
+            raise
+        except asyncio.CancelledError as cancellation:
+            # A write that failed while its task was being cancelled.
+            if isinstance(cancellation.__cause__, (TransportError, OSError)):
+                self._initialised = False
+            raise
+
+    async def _apply_clear(self, session: BusSession) -> None:
+        """Send the clear command and cache the rows as empty.
+
+        Args:
+            session: The open transaction to write in.
+
+        Raises:
+            TransportError: If the bus rejects the write. The cached rows are kept.
+        """
+        await self._send_command(session, COMMAND_CLEAR)
+        self._rows = ("", "")
+
+    async def _apply_color(self, session: BusSession, color: BacklightColor) -> None:
+        """Write the three backlight channels and cache the colour.
+
+        Args:
+            session: The open transaction to write in.
+            color: Already validated ``(red, green, blue)`` triple.
+
+        Raises:
+            TransportError: If the bus rejects a write. The cached colour is kept.
+        """
+        await self._send_color(session, color)
         self._color = color
 
     async def _send_command(self, session: BusSession, command: int) -> None:
         """Send one command byte to the text controller.
+
+        A settling command is marked pending before it is sent, because a write
+        that is interrupted or reported as failed may still have reached the
+        controller.
 
         Args:
             session: The open transaction to write in.
@@ -429,6 +649,8 @@ class RgbLcd(I2CDevice):
         Raises:
             TransportError: If the bus rejects the write.
         """
+        if command in SETTLING_COMMANDS:
+            self._settle_pending = True
         await session.write_register(TEXT_ADDRESS, COMMAND_REGISTER, command)
 
     async def _send_row(self, session: BusSession, row: str) -> None:

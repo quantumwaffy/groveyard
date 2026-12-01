@@ -37,13 +37,14 @@ from groveyard.protocol.commands import (
     DhtVariant,
 )
 from groveyard.transport.base import RetryPolicy
+from groveyard.uninterruptible import Uninterruptible
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from groveyard.ports import PinMode
     from groveyard.protocol.commands import CommandSpec
-    from groveyard.transport.base import Transport
+    from groveyard.transport.base import BusSession, Transport
 
 DEFAULT_NOT_READY_ATTEMPTS: Final[int] = 5
 """How many times a whole transaction is repeated while the board says "not ready"."""
@@ -168,18 +169,20 @@ class BridgeProtocol:
         payload = await self._transact(BridgeCommand.DIGITAL_READ, pin)
         return payload[0]
 
-    async def digital_write(self, pin: int, value: int) -> None:
+    async def digital_write(self, pin: int, value: int, on_written: Callable[[], None] | None = None) -> None:
         """Drive a digital pin high or low.
 
         Args:
             pin: Grove pin number (``2..8``).
             value: ``0`` for low, ``1`` for high.
+            on_written: Called once the board has accepted the write, even if the
+                caller has been cancelled meanwhile. It must not block or raise.
 
         Raises:
             ValueError: If ``value`` is not a byte.
             TransportError: If the bus itself failed.
         """
-        await self._transact(BridgeCommand.DIGITAL_WRITE, pin, value)
+        await self._transact(BridgeCommand.DIGITAL_WRITE, pin, value, on_written=on_written)
 
     async def analog_read(self, pin: int) -> int:
         """Read the 10-bit ADC value of an analog pin.
@@ -198,23 +201,25 @@ class BridgeProtocol:
         payload = await self._transact(BridgeCommand.ANALOG_READ, pin)
         return self._decode_word(payload)
 
-    async def analog_write(self, pin: int, value: int) -> None:
+    async def analog_write(self, pin: int, value: int, on_written: Callable[[], None] | None = None) -> None:
         """Set the PWM duty cycle of a pin.
 
         Args:
             pin: Grove pin number the firmware can PWM.
             value: Duty cycle in ``0..255``.
+            on_written: Called once the board has accepted the write, even if the
+                caller has been cancelled meanwhile. It must not block or raise.
 
         Raises:
             ValueError: If ``value`` is not a byte.
             TransportError: If the bus itself failed.
         """
-        await self._transact(BridgeCommand.ANALOG_WRITE, pin, value)
+        await self._transact(BridgeCommand.ANALOG_WRITE, pin, value, on_written=on_written)
 
     async def ultrasonic_read(self, pin: int) -> int:
         """Trigger an ultrasonic ping and read the measured distance.
 
-        The firmware needs roughly 50 ms between the write and the read; that
+        The library waits 80 ms between the write and the read; that
         delay happens inside the bus session (``docs/protocol.md`` section 3).
 
         Args:
@@ -266,6 +271,7 @@ class BridgeProtocol:
         arg2: int = 0,
         arg3: int = 0,
         validate: Callable[[bytes], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> bytes:
         """Run one command as an atomic bus transaction, retrying while not ready.
 
@@ -285,6 +291,7 @@ class BridgeProtocol:
                 :class:`~groveyard.errors.DeviceNotReadyError` for a reply that is
                 well-formed but implausible, which is how a failed sensor exchange
                 (a DHT frame full of ``NaN``) becomes a retry rather than an error.
+            on_written: Optional notification that the board accepted the frame.
 
         Returns:
             The reply payload with the echo byte stripped; empty for write-only
@@ -304,7 +311,7 @@ class BridgeProtocol:
             delay = self._retry_policy.delay_before(attempt)
             if delay:
                 await asyncio.sleep(delay)
-            reply = await self._exchange(spec, frame)
+            reply = await self._exchange(spec, frame, on_written)
             if not spec.expects_reply:
                 return b""
             try:
@@ -318,12 +325,20 @@ class BridgeProtocol:
         msg = f"board did not answer {command.name} after {self._retry_policy.attempts} attempt(s)"
         raise DeviceNotReadyError(msg) from not_ready
 
-    async def _exchange(self, spec: CommandSpec, frame: bytes) -> bytes:
+    async def _exchange(self, spec: CommandSpec, frame: bytes, on_written: Callable[[], None] | None) -> bytes:
         """Perform one write/settle/read cycle inside a single bus session.
+
+        Once the bus is ours the cycle always runs to its end: the firmware drops
+        any command that arrives while it is still servicing this one, so letting
+        a cancelled task release the bus early could silently lose another task's
+        write — an actuator being switched off, for instance. A cancellation is
+        therefore delivered after the cycle, delayed by at most the command's
+        settle time plus its bus operations. Waiting for the bus stays cancellable.
 
         Args:
             spec: Wire facts for the command being issued.
             frame: The four command bytes to write.
+            on_written: Optional notification that the board accepted the frame.
 
         Returns:
             The raw reply, echo byte included; empty for write-only commands.
@@ -332,11 +347,36 @@ class BridgeProtocol:
             TransportError: If the bus itself failed.
         """
         async with self._transport.session() as bus:
-            await bus.write(self._address, frame)
-            await bus.settle(spec.settle_seconds)
-            if not spec.expects_reply:
-                return b""
-            return await bus.read(self._address, spec.reply_length)
+            return await Uninterruptible.run(self._run_cycle(bus, spec, frame, on_written))
+
+    async def _run_cycle(
+        self,
+        bus: BusSession,
+        spec: CommandSpec,
+        frame: bytes,
+        on_written: Callable[[], None] | None,
+    ) -> bytes:
+        """Write, settle and read in an already open bus session.
+
+        Args:
+            bus: The open session.
+            spec: Wire facts for the command being issued.
+            frame: The four command bytes to write.
+            on_written: Optional notification that the board accepted the frame.
+
+        Returns:
+            The raw reply, echo byte included; empty for write-only commands.
+
+        Raises:
+            TransportError: If the bus itself failed.
+        """
+        await bus.write(self._address, frame)
+        if on_written is not None:
+            on_written()
+        await bus.settle(spec.settle_seconds)
+        if not spec.expects_reply:
+            return b""
+        return await bus.read(self._address, spec.reply_length)
 
     def _encode(self, command: BridgeCommand, arg1: int, arg2: int, arg3: int) -> bytes:
         """Build the fixed-width command frame.

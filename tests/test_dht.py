@@ -8,17 +8,20 @@ import struct
 
 import pytest
 
+from gates import GatedTransport, cancel_repeatedly, settle_loop
 from groveyard.board import Board
 from groveyard.devices.dht import Dht, DhtReading
 from groveyard.errors import DeviceClosedError, DeviceNotReadyError
 from groveyard.ports import DigitalPort
 from groveyard.protocol.bridge import DEFAULT_NOT_READY_ATTEMPTS, DHT_PAYLOAD_FORMAT
-from groveyard.protocol.commands import DHT_SETTLE_SECONDS, BridgeCommand, DhtVariant
+from groveyard.protocol.commands import DHT_SETTLE_SECONDS, DIGITAL_LOW, BridgeCommand, DhtVariant
 from groveyard.testing.firmware import FakeBridgeFirmware
-from groveyard.transport.fake import FakeTransport
+from groveyard.transport.fake import BusRead, BusSettle, BusWrite, FakeTransport
 
 SENSOR_PORT = DigitalPort.D7
 ROOM_READING = (23.5, 61.0)
+FIRMWARE_MEASUREMENT_SECONDS = 0.275
+MIN_SETTLE_MARGIN_SECONDS = 0.05
 
 
 class _TrackingBoard(Board):
@@ -97,6 +100,15 @@ async def test_read_waits_the_documented_settle_time(board: Board, transport: Fa
 
     assert transport.delays[-1] == DHT_SETTLE_SECONDS
     assert transport.delays.count(DHT_SETTLE_SECONDS) == 1
+
+    # The wait must hold the bus: write, settle and read share one transaction.
+    session = transport.events[-1].session_id
+    assert [type(event) for event in transport.events_of(session)] == [BusWrite, BusSettle, BusRead]
+
+
+def test_settle_time_outlasts_the_firmware_measurement() -> None:
+    """Reading before the ~275 ms measurement ends only ever yields "not ready"."""
+    assert DHT_SETTLE_SECONDS >= FIRMWARE_MEASUREMENT_SECONDS + MIN_SETTLE_MARGIN_SECONDS
 
 
 async def test_last_reading_is_cached_without_bus_traffic(board: Board, firmware: FakeBridgeFirmware) -> None:
@@ -245,3 +257,79 @@ async def test_cancellation_mid_read_leaves_the_sensor_usable(board: Board, firm
 
     assert sensor.last_reading is None
     assert await sensor.read() == DhtReading(temperature_celsius=23.5, humidity_percent=61.0)
+
+
+@pytest.mark.parametrize("cancellations", [1, 2, 5])
+async def test_a_read_cancelled_mid_settle_finishes_its_cycle_before_other_traffic(
+    firmware: FakeBridgeFirmware,
+    cancellations: int,
+) -> None:
+    """The firmware drops a command that arrives while it is still measuring.
+
+    Releasing the bus on cancellation would let another task's "off" be lost.
+    """
+    transport = GatedTransport(responder=firmware)
+    firmware.dht_readings[SENSOR_PORT] = ROOM_READING
+    async with Board(transport) as board:
+        sensor = Dht(board, SENSOR_PORT)
+        before = await sensor.read()
+        firmware.dht_readings[SENSOR_PORT] = (30.0, 20.0)
+        marker = len(transport.events)
+
+        with transport.hold(BridgeCommand.DHT_READ) as gate:
+            reader = asyncio.create_task(sensor.read())
+            await gate.reached()
+            writer = asyncio.create_task(board.digital_write(DigitalPort.D4, DIGITAL_LOW))
+            await settle_loop()
+
+            await cancel_repeatedly(reader, cancellations)
+
+            assert not reader.done()
+            assert not writer.done()
+            assert DigitalPort.D4 not in firmware.digital_outputs
+
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        await writer
+
+        events = transport.events[marker:]
+        assert [type(event) for event in events] == [BusWrite, BusSettle, BusRead, BusWrite, BusSettle]
+        assert len({event.session_id for event in events[:3]}) == 1
+        assert len({event.session_id for event in events}) == 2
+        assert events[1] == BusSettle(events[0].session_id, DHT_SETTLE_SECONDS)
+        assert transport.writes[-1].payload == bytes([BridgeCommand.DIGITAL_WRITE, DigitalPort.D4, DIGITAL_LOW, 0])
+        assert not transport.has_interleaved_sessions()
+        assert sensor.last_reading == before
+        assert await sensor.read() == DhtReading(temperature_celsius=30.0, humidity_percent=20.0)
+
+
+async def test_a_cancelled_read_is_not_retried_when_the_board_was_not_ready(firmware: FakeBridgeFirmware) -> None:
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        sensor = Dht(board, SENSOR_PORT)
+        firmware.not_ready_replies = 1
+        with transport.hold(BridgeCommand.DHT_READ) as gate:
+            reader = asyncio.create_task(sensor.read())
+            await gate.reached()
+            await cancel_repeatedly(reader, 2)
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        assert len(_frames_for(firmware, BridgeCommand.DHT_READ)) == 1
+        assert sensor.last_reading is None
+
+
+async def test_a_read_waiting_for_the_bus_is_cancelled_promptly(firmware: FakeBridgeFirmware) -> None:
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        sensor = Dht(board, SENSOR_PORT)
+        with transport.hold(BridgeCommand.DIGITAL_WRITE) as gate:
+            writer = asyncio.create_task(board.digital_write(DigitalPort.D4, DIGITAL_LOW))
+            await gate.reached()
+            reader = asyncio.create_task(sensor.read())
+            await settle_loop()
+            await cancel_repeatedly(reader, 1)
+            assert reader.cancelled()
+            assert not writer.done()
+        await writer
+        assert _frames_for(firmware, BridgeCommand.DHT_READ) == []
+        await sensor.read()  # neither lock was leaked

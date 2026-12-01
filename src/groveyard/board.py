@@ -40,8 +40,10 @@ from groveyard.ports import AnalogPort, DigitalPort, PinMode, PortKind
 from groveyard.protocol.bridge import BridgeProtocol
 from groveyard.protocol.commands import DhtVariant
 from groveyard.transport.i2c import DEFAULT_BUS_NUMBER, SMBusTransport
+from groveyard.uninterruptible import Uninterruptible
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
     from types import TracebackType
 
@@ -51,6 +53,9 @@ if TYPE_CHECKING:
     from groveyard.transport.base import BusSession, RetryPolicy, Transport
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+DEVICE_CLOSE_ATTEMPTS: Final[int] = 2
+"""How often closing a device is tried when event-loop teardown cancels it."""
 
 type PortKey = tuple[PortKind, int]
 """Identity of a socket: its family plus its number, so ``D2`` and ``A2`` differ."""
@@ -136,7 +141,8 @@ class Board:
 
         Idempotent, and safe to call from several tasks at once: the lifecycle
         lock makes the check-and-open one step, so two callers cannot both open a
-        handle or both run the handshake.
+        handle or both run the handshake. If it fails or is cancelled, the bus is
+        closed again, which first waits for a transaction in progress.
 
         Returns:
             The board itself, so it can be used fluently.
@@ -149,15 +155,26 @@ class Board:
         async with self._lifecycle_lock:
             if self._connected:
                 return self
-            await self._transport.open()
             try:
+                await self._transport.open()
                 self._firmware_version = await self._bridge.firmware_version()
-            except GroveyardError:
-                await self._transport.close()
+            except (GroveyardError, asyncio.CancelledError):
+                await Uninterruptible.run(self._close_after_failed_connect())
                 raise
             self._connected = True
             _LOGGER.debug("connected to GrovePi+ firmware %s", self._firmware_version)
             return self
+
+    async def _close_after_failed_connect(self) -> None:
+        """Close the bus without hiding why connecting failed.
+
+        A failure to close is logged: raising it would replace the original error
+        or cancellation the caller is waiting for.
+        """
+        try:
+            await self._transport.close()
+        except GroveyardError:
+            _LOGGER.warning("the bus could not be closed after a failed connect", exc_info=True)
 
     async def disconnect(self) -> None:
         """Shut every attached device down safely and close the bus.
@@ -167,9 +184,14 @@ class Board:
         down is logged and skipped: one broken module must not keep the bus open.
         Idempotent.
 
-        Shutting down is a cleanup path, so the whole sweep runs inside a shield:
-        a Ctrl-C or a collapsing :class:`asyncio.TaskGroup` cannot interrupt it
-        half-way and leave actuators energised with the bus descriptor still open.
+        Shutting down is a cleanup path, so the whole sweep is uninterruptible: a
+        Ctrl-C or a collapsing :class:`asyncio.TaskGroup` — even several in a row —
+        cannot stop it half-way and leave actuators energised with the bus
+        descriptor still open.
+        The sweep waits for operations already holding a device lock; a running
+        :meth:`~groveyard.devices.buzzer.Buzzer.beep` is cut short. It must not be
+        called from within a device operation, and a device whose ``close()`` never
+        finishes blocks it.
         The sweep is awaited to completion first, and only then is the
         cancellation re-raised, so when this method returns — or raises — the
         board really is shut down.
@@ -179,12 +201,7 @@ class Board:
                 Every device has still been shut down and the bus is closed.
         """
         async with self._lifecycle_lock:
-            shutdown = asyncio.ensure_future(self._shut_everything_down())
-            try:
-                await asyncio.shield(shutdown)
-            except asyncio.CancelledError:
-                await shutdown
-                raise
+            await Uninterruptible.run(self._shut_everything_down())
 
     async def _shut_everything_down(self) -> None:
         """Close every device, then the bus. Runs under the lifecycle lock.
@@ -196,8 +213,8 @@ class Board:
             if self._connected:
                 for device in list(self._devices.values()):
                     try:
-                        await device.close()
-                    except GroveyardError:
+                        await self._close_device(device)
+                    except Exception:  # any driver's bug: the devices after it must still be closed
                         _LOGGER.warning(
                             "device on %s failed to shut down cleanly",
                             device.describe(),
@@ -207,6 +224,27 @@ class Board:
             self._connected = False
             self._pin_modes.clear()
             await self._transport.close()
+
+    async def _close_device(self, device: Device) -> None:
+        """Close one device in a task of its own, trying again if that is cancelled.
+
+        An ordinary task, because a device's shutdown may use timeouts and task
+        groups, which rely on being cancellable. Event-loop teardown cancels such a
+        task directly; it does so once, so a second attempt completes.
+
+        Args:
+            device: The device to close.
+
+        Raises:
+            Exception: Whatever the device's shutdown raised.
+        """
+        for _ in range(DEVICE_CLOSE_ATTEMPTS):
+            closing = asyncio.create_task(device.close())
+            await asyncio.wait({closing})
+            if not closing.cancelled():
+                closing.result()
+                return
+        _LOGGER.warning("shutting down %s was cancelled repeatedly", device.describe())
 
     async def __aenter__(self) -> Self:
         """Connect on entering an ``async with`` block.
@@ -322,19 +360,26 @@ class Board:
         self._require_connected()
         return await self._bridge.digital_read(int(port))
 
-    async def digital_write(self, port: DigitalPort, value: int) -> None:
+    async def digital_write(
+        self,
+        port: DigitalPort,
+        value: int,
+        on_written: Callable[[], None] | None = None,
+    ) -> None:
         """Drive a digital socket high or low.
 
         Args:
             port: Digital socket to drive.
             value: ``0`` for low, ``1`` for high.
+            on_written: Called once the board has accepted the write, even if the
+                caller has been cancelled meanwhile. It must not block or raise.
 
         Raises:
             NotConnectedError: If the board is not connected.
             TransportError: If the bus itself failed.
         """
         self._require_connected()
-        await self._bridge.digital_write(int(port), value)
+        await self._bridge.digital_write(int(port), value, on_written)
 
     async def analog_read(self, port: AnalogPort) -> int:
         """Read the ADC value of an analog socket.
@@ -354,20 +399,22 @@ class Board:
         self._require_connected()
         return await self._bridge.analog_read(int(port))
 
-    async def analog_write(self, port: Port, value: int) -> None:
+    async def analog_write(self, port: Port, value: int, on_written: Callable[[], None] | None = None) -> None:
         """Set the PWM duty cycle of a socket.
 
         Args:
             port: Socket to drive. Digital sockets that the firmware can PWM are
                 the usual target.
             value: Duty cycle in ``0..255``.
+            on_written: Called once the board has accepted the write, even if the
+                caller has been cancelled meanwhile. It must not block or raise.
 
         Raises:
             NotConnectedError: If the board is not connected.
             TransportError: If the bus itself failed.
         """
         self._require_connected()
-        await self._bridge.analog_write(int(port), value)
+        await self._bridge.analog_write(int(port), value, on_written)
 
     async def ultrasonic_read(self, port: DigitalPort) -> int:
         """Trigger an ultrasonic ping and read the distance it measured.

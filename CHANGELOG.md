@@ -9,6 +9,65 @@ changes to the public API.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-02
+
+### Added
+
+- `RgbLcd.reinitialise()` repeats the panel's initialisation sequence and
+  restores the current text and colour, so a display that has lost its
+  configuration can be recovered without recreating the driver. The driver
+  cannot detect that condition, so the application decides when to call it.
+
+### Fixed
+
+- `Dht` reads failed with `DeviceNotReadyError` when other devices were using
+  the bus. The wait before collecting a reading was 0.25 s, shorter than the
+  ~275 ms the firmware needs; it is now 0.35 s.
+- `Ultrasonic` reads released the bus after 50 ms. If the sensor is silent
+  (disconnected, faulty) the firmware stays busy for longer, up to a nominal 75 ms,
+  and discards other devices' commands meanwhile. The wait is now 80 ms.
+- `is_on` and `brightness` now record a write that reached the board even if the
+  task was cancelled meanwhile.
+- `Buzzer.close()` and `Board.disconnect()` cut a running beep short instead of
+  waiting for it.
+- Bus operations in progress also finish when `asyncio.run()` tears the loop down.
+- `RgbLcd` initialisation now sets the entry mode, which a panel left shifting its
+  text kept even after being initialised again.
+- After a failed write, the next `RgbLcd` operation initialises the panel again and
+  restores its text and colour.
+- `RgbLcd.close()` now darkens the backlight before clearing the text, so a
+  text-controller failure no longer leaves the panel lit, and it darkens a panel
+  whose initialisation was interrupted.
+- A cancelled `RgbLcd.clear()` no longer leaves erased text in `rows`, and an
+  operation that follows a cancelled one waits out the controller's settle time.
+- Cancelling a task during a bus call released the bus lock while the call was
+  still running in its worker thread. The lock is now held until it finishes.
+- Cancelling a bridged command, such as a DHT read, released the bus while the
+  firmware was still busy and discarding commands, which could lose another
+  device's write. The cycle now completes before the cancellation is delivered,
+  up to about 0.35 s later for a DHT read.
+- A second cancellation or Ctrl-C during `Board.disconnect()` no longer aborts the
+  shutdown of the remaining devices, and neither does a device whose `close()`
+  raises something other than a `GroveyardError`.
+- Cancelling `Buzzer.beep()` during the writes that start and end the sound, or a
+  second time while it is being silenced, no longer leaves the buzzer on or
+  releases its lock early.
+- Cancelling `Board.connect()` no longer leaves the bus open, and cancelling
+  `SMBusTransport.open()` no longer loses the handle being opened.
+
+### Changed
+
+- Custom `Transport` and `BusSession` implementations may run in a task that ignores
+  cancellation, so they must be bounded in time without `asyncio.timeout`,
+  `asyncio.wait_for` or `asyncio.TaskGroup`.
+- `Board` and `BridgeProtocol` `digital_write()` / `analog_write()` accept an
+  optional `on_written` callback.
+- An operating-system error while closing the bus is raised as `TransportError`
+  instead of a bare `OSError`.
+- `RgbLcd.close()` may raise `TransportError` if the backlight controller failed
+  on its first write; it previously did nothing in that case.
+- `FakeTransport.wait()` yields to the event loop, so tests can cancel inside it.
+
 ## [0.1.2] - 2026-08-09
 
 Initial release: the full async driver stack for a GrovePi+ starter kit.
@@ -107,5 +166,6 @@ every driver in this release has now been confirmed to work end to end.
 See the [architecture documentation](https://quantumwaffy.github.io/groveyard/architecture/)
 for the reasoning behind all of the above.
 
-[Unreleased]: https://github.com/quantumwaffy/groveyard/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/quantumwaffy/groveyard/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/quantumwaffy/groveyard/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/quantumwaffy/groveyard/releases/tag/v0.1.2

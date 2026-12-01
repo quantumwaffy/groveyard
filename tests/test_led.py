@@ -7,11 +7,12 @@ import asyncio
 import pytest
 
 from frames import CommandLog
+from gates import GatedTransport
 from groveyard.board import Board
 from groveyard.devices.led import MAX_BRIGHTNESS, MIN_BRIGHTNESS, Led
 from groveyard.errors import DeviceClosedError
 from groveyard.ports import DigitalPort, PinMode
-from groveyard.protocol.commands import DIGITAL_LOW, PWM_MAX_DUTY
+from groveyard.protocol.commands import DIGITAL_LOW, PWM_MAX_DUTY, BridgeCommand
 from groveyard.testing.firmware import FakeBridgeFirmware
 from groveyard.transport.fake import FakeTransport
 
@@ -168,3 +169,20 @@ async def test_disconnecting_the_board_darkens_the_led(
     await board.disconnect()
     assert firmware.digital_outputs[PORT] == DIGITAL_LOW
     assert led.brightness == MIN_BRIGHTNESS
+
+
+async def test_a_cancelled_brightness_write_that_landed_is_recorded() -> None:
+    firmware = FakeBridgeFirmware()
+    transport = GatedTransport(responder=firmware)
+    async with Board(transport) as board:
+        led = Led(board, PORT)
+        with transport.hold(BridgeCommand.ANALOG_WRITE, PORT) as gate:
+            task = asyncio.create_task(led.set_brightness(0.5))
+            await gate.reached()
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert firmware.pwm_outputs[PORT] == duty_of(0.5)
+        assert led.brightness == pytest.approx(0.5)
+        assert led.is_on

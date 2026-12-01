@@ -293,9 +293,14 @@ class FakeTransport(Transport):
     async def wait(self, seconds: float) -> None:
         """Record a bus-free delay without waiting for it.
 
+        Yields to the event loop once before recording, exactly as
+        :meth:`FakeSession.settle` does, so a task can be cancelled inside the wait
+        and other tasks can run during it.
+
         Args:
             seconds: Delay the caller asked for.
         """
+        await asyncio.sleep(0)
         self.events.append(BusWait(NO_SESSION, seconds))
 
     def events_of(self, session_id: int) -> list[BusEvent]:

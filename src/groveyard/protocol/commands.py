@@ -30,11 +30,23 @@ BUS_IDLE_BYTE: Final[int] = 0xFF
 DEFAULT_SETTLE_SECONDS: Final[float] = 0.002
 """Time the firmware needs for a simple digital or analog operation."""
 
-ULTRASONIC_SETTLE_SECONDS: Final[float] = 0.05
-"""Time the firmware needs to run an ultrasonic ping and time the echo."""
+ULTRASONIC_SETTLE_SECONDS: Final[float] = 0.08
+"""Time the firmware needs to run an ultrasonic ping and time the echo.
 
-DHT_SETTLE_SECONDS: Final[float] = 0.25
-"""Time the firmware needs for the single-wire DHT exchange."""
+A working sensor answers within about 30 ms even when no echo returns. The wait
+covers a silent one (disconnected, faulty) as well, for which the firmware waits
+out its nominal 75 ms timeout. While it waits it discards every other command, so a
+shorter settle would lose other devices' writes (``docs/protocol.md`` section 3).
+"""
+
+DHT_SETTLE_SECONDS: Final[float] = 0.35
+"""Time the firmware needs for the single-wire DHT exchange.
+
+The measurement itself takes about 275 ms; the rest is margin. Reading earlier
+yields ``DATA_NOT_AVAILABLE`` and releases the bus before the retry, so other
+traffic can keep a reading from ever being collected (``docs/protocol.md``
+section 3).
+"""
 
 ADC_MAX_COUNTS: Final[int] = 1023
 """Full-scale value of the board's 10-bit ADC."""

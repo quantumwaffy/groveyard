@@ -329,7 +329,11 @@ class DigitalOutputDevice(BridgedDevice[DigitalPort]):
 
     @property
     def is_on(self) -> bool:
-        """The level this driver last commanded, without touching the bus."""
+        """The level this driver last commanded, without touching the bus.
+
+        A write that reached the board is recorded even if the task that asked for
+        it was cancelled meanwhile.
+        """
         return self._is_on
 
     async def on(self) -> None:
@@ -396,14 +400,28 @@ class DigitalOutputDevice(BridgedDevice[DigitalPort]):
         """
         self._require_open()
         await self._ensure_mode_locked(PinMode.OUTPUT)
-        await self._board.digital_write(self._port, DIGITAL_HIGH if state else DIGITAL_LOW)
+        await self._board.digital_write(
+            self._port,
+            DIGITAL_HIGH if state else DIGITAL_LOW,
+            on_written=lambda: self._record_state(state=state),
+        )
+
+    def _record_state(self, *, state: bool) -> None:
+        """Cache a level the board has accepted. Lock held.
+
+        Args:
+            state: ``True`` for on, ``False`` for off.
+        """
         self._is_on = state
 
     async def _shutdown_locked(self) -> None:
         """Drive the output low so the module cannot be left energised. Lock held."""
         await self._ensure_mode_locked(PinMode.OUTPUT)
-        await self._board.digital_write(self._port, DIGITAL_LOW)
-        self._is_on = False
+        await self._board.digital_write(
+            self._port,
+            DIGITAL_LOW,
+            on_written=lambda: self._record_state(state=False),
+        )
 
 
 class AnalogInputDevice(BridgedDevice[AnalogPort]):
